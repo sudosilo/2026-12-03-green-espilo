@@ -24,11 +24,12 @@ jobs:
           arduino-cli core install esp32:esp32
 
       - name: Compile
+        id: compile
         run: |
+          set -o pipefail
           arduino-cli compile \
             --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=min_spiffs" \
-            --output-dir out espilo
-          ls -la out
+            --output-dir out espilo 2>&1 | tee build.log
           cp out/espilo.ino.merged.bin espilo-usb-first-flash.bin
           cp out/espilo.ino.bin espilo-wifi-update.bin
 
@@ -40,3 +41,12 @@ jobs:
           files: |
             espilo-usb-first-flash.bin
             espilo-wifi-update.bin
+
+      - name: Publish failed build log
+        if: failure()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: failed-${{ github.run_number }}
+          name: Failed build ${{ github.run_number }}
+          prerelease: true
+          files: build.log
