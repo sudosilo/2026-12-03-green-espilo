@@ -3,6 +3,9 @@
 // power control (press, hold, reset, cycle), camera console,
 // LIS3DH vibration and movement sensing, event log, SD card logging,
 // internet time, wiring page, password change, firmware update.
+// Version 3: local motion watch on the board that outlines moving things
+// with polygons, an Ask AI button that sends the frame to the shared server
+// for labeled outlines, and firmware updates pulled straight from GitHub.
 
 #include <WiFi.h>
 #include <WebServer.h>
@@ -12,9 +15,16 @@
 #include <SD_MMC.h>
 #include <time.h>
 #include "esp_camera.h"
+#include "jpeg_decoder.h"
+#include <HTTPUpdate.h>
+#include <NetworkClientSecure.h>
+
+const char *FW_VERSION = "v3";
+const char *GH_UPDATE_URL = "https://github.com/sudosilo/2026-12-03-green-espilo/releases/latest/download/espilo-wifi-update.bin";
 
 // Declared up front so the Arduino builder sees them before use
 struct Step { int pin; uint32_t ms; };
+struct Pt { int16_t x, y; };
 String dur(uint32_t ms);
 bool startSequence(const Step *s, int n);
 
@@ -383,6 +393,247 @@ camera_fb_t *freshFrame() {
   return fb;
 }
 
+// ---------- local vision ----------
+// Each frame is decoded at one eighth size (128 by 96), averaged down to a
+// 64 by 48 grid, and compared with a slowly learned background. Changed cells
+// are grouped into areas, and each area gets a box and a hull polygon.
+// Coordinates go out on a 0 to 1000 scale so any screen can draw them.
+const int SMW = 128, SMH = 96;
+const int GW = 64, GH = 48, GN = GW * GH;
+const int DIFF_LIMIT = 26;
+const int MIN_CELLS = 5;
+const int MAX_AREAS = 8;
+
+bool watchOn = false;
+bool bgReady = false;
+uint8_t *smallRgb = nullptr;
+float bgGrid[GN];
+uint8_t curGrid[GN];
+uint8_t maskGrid[GN];
+uint8_t tmpGrid[GN];
+int16_t labelGrid[GN];
+int16_t fillStack[GN];
+String detJson = "[]";
+int detCount = 0, lastDetCount = 0;
+uint32_t detFrame = 0, detAt = 0, detCost = 0;
+uint32_t lastLoopDetect = 0, lastSnapAt = 0, lastMotionEvent = 0;
+bool sceneJump = false;
+
+long cross3(const Pt &o, const Pt &a, const Pt &b) {
+  return (long)(a.x - o.x) * (b.y - o.y) - (long)(a.y - o.y) * (b.x - o.x);
+}
+
+// Monotone chain convex hull, points sorted by x then y
+int hullOf(Pt *p, int n, Pt *out) {
+  for (int i = 1; i < n; i++) {
+    Pt k = p[i]; int j = i - 1;
+    while (j >= 0 && (p[j].x > k.x || (p[j].x == k.x && p[j].y > k.y))) { p[j + 1] = p[j]; j--; }
+    p[j + 1] = k;
+  }
+  if (n < 3) { for (int i = 0; i < n; i++) out[i] = p[i]; return n; }
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    while (m >= 2 && cross3(out[m - 2], out[m - 1], p[i]) <= 0) m--;
+    out[m++] = p[i];
+  }
+  for (int i = n - 2, lo = m + 1; i >= 0; i--) {
+    while (m >= lo && cross3(out[m - 2], out[m - 1], p[i]) <= 0) m--;
+    out[m++] = p[i];
+  }
+  return m - 1;
+}
+
+bool decodeSmall(camera_fb_t *fb) {
+  if (!smallRgb) smallRgb = (uint8_t *)ps_malloc(SMW * SMH * 3);
+  if (!smallRgb || fb->format != PIXFORMAT_JPEG) return false;
+  esp_jpeg_image_cfg_t cfg = {};
+  cfg.indata = fb->buf;
+  cfg.indata_size = fb->len;
+  cfg.outbuf = smallRgb;
+  cfg.outbuf_size = SMW * SMH * 3;
+  cfg.out_format = JPEG_IMAGE_FORMAT_RGB888;
+  cfg.out_scale = JPEG_IMAGE_SCALE_1_8;
+  esp_jpeg_image_output_t info = {};
+  if (esp_jpeg_decode(&cfg, &info) != ESP_OK) return false;
+  if (info.width != SMW || info.height != SMH) return false;
+  // Equal weight on the first and last color byte, so the color order never matters
+  static uint16_t acc[GN];
+  memset(acc, 0, sizeof(acc));
+  for (int y = 0; y < SMH; y++) {
+    const uint8_t *row = smallRgb + y * SMW * 3;
+    for (int x = 0; x < SMW; x++) {
+      const uint8_t *px = row + x * 3;
+      acc[(y >> 1) * GW + (x >> 1)] += (px[0] + 2 * px[1] + px[2]) >> 2;
+    }
+  }
+  for (int i = 0; i < GN; i++) curGrid[i] = acc[i] >> 2;
+  return true;
+}
+
+void detectFrame(camera_fb_t *fb) {
+  uint32_t t0 = millis();
+  if (!decodeSmall(fb)) return;
+  detFrame++;
+  detAt = millis();
+  if (!bgReady) {
+    for (int i = 0; i < GN; i++) bgGrid[i] = curGrid[i];
+    bgReady = true;
+    detJson = "[]"; detCount = 0; detCost = millis() - t0;
+    return;
+  }
+  // Follow overall brightness so auto exposure does not count as motion
+  float meanCur = 0, meanBg = 0;
+  for (int i = 0; i < GN; i++) { meanCur += curGrid[i]; meanBg += bgGrid[i]; }
+  float shift = (meanCur - meanBg) / GN;
+  int changed = 0;
+  for (int i = 0; i < GN; i++) {
+    float d = fabsf(curGrid[i] - (bgGrid[i] + shift));
+    maskGrid[i] = d > DIFF_LIMIT;
+    changed += maskGrid[i];
+  }
+  // Lights switched or camera bumped: learn the new scene instead of outlining everything
+  if (changed > GN * 6 / 10) {
+    for (int i = 0; i < GN; i++) bgGrid[i] = curGrid[i];
+    sceneJump = true;
+    detJson = "[]"; detCount = 0; detCost = millis() - t0;
+    return;
+  }
+  sceneJump = false;
+  // Drop lone specks, then grow each area by one cell
+  for (int y = 0; y < GH; y++) for (int x = 0; x < GW; x++) {
+    int i = y * GW + x, nb = 0;
+    if (!maskGrid[i]) { tmpGrid[i] = 0; continue; }
+    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      int xx = x + dx, yy = y + dy;
+      if (xx >= 0 && yy >= 0 && xx < GW && yy < GH && maskGrid[yy * GW + xx]) nb++;
+    }
+    tmpGrid[i] = nb >= 2;
+  }
+  for (int y = 0; y < GH; y++) for (int x = 0; x < GW; x++) {
+    uint8_t v = 0;
+    for (int dy = -1; dy <= 1 && !v; dy++) for (int dx = -1; dx <= 1 && !v; dx++) {
+      int xx = x + dx, yy = y + dy;
+      if (xx >= 0 && yy >= 0 && xx < GW && yy < GH && tmpGrid[yy * GW + xx]) v = 1;
+    }
+    maskGrid[y * GW + x] = v;
+  }
+  // Group touching cells into areas
+  struct Area { int cells, x0, y0, x1, y1; int16_t rowL[GH], rowR[GH]; };
+  static Area areas[24];
+  int nAreas = 0;
+  for (int i = 0; i < GN; i++) labelGrid[i] = -1;
+  for (int start = 0; start < GN; start++) {
+    if (!maskGrid[start] || labelGrid[start] >= 0) continue;
+    int id = nAreas < 24 ? nAreas : 23;
+    Area tmp; Area &a = nAreas < 24 ? areas[id] : tmp;
+    a.cells = 0; a.x0 = GW; a.y0 = GH; a.x1 = -1; a.y1 = -1;
+    for (int r = 0; r < GH; r++) { a.rowL[r] = GW; a.rowR[r] = -1; }
+    int sp = 0;
+    fillStack[sp++] = start; labelGrid[start] = id;
+    while (sp) {
+      int c = fillStack[--sp];
+      int cx = c % GW, cy = c / GW;
+      a.cells++;
+      if (cx < a.x0) a.x0 = cx; if (cx > a.x1) a.x1 = cx;
+      if (cy < a.y0) a.y0 = cy; if (cy > a.y1) a.y1 = cy;
+      if (cx < a.rowL[cy]) a.rowL[cy] = cx; if (cx > a.rowR[cy]) a.rowR[cy] = cx;
+      for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+        int xx = cx + dx, yy = cy + dy;
+        if (xx < 0 || yy < 0 || xx >= GW || yy >= GH) continue;
+        int n = yy * GW + xx;
+        if (maskGrid[n] && labelGrid[n] < 0 && sp < GN) { labelGrid[n] = id; fillStack[sp++] = n; }
+      }
+    }
+    if (nAreas < 24 && a.cells >= MIN_CELLS) nAreas++;
+  }
+  // Biggest areas first
+  for (int i = 1; i < nAreas; i++) {
+    Area k = areas[i]; int j = i - 1;
+    while (j >= 0 && areas[j].cells < k.cells) { areas[j + 1] = areas[j]; j--; }
+    areas[j + 1] = k;
+  }
+  if (nAreas > MAX_AREAS) nAreas = MAX_AREAS;
+  String j = "[";
+  static Pt pts[GH * 4], hull[GH * 4 + 2];
+  for (int k = 0; k < nAreas; k++) {
+    Area &a = areas[k];
+    int np = 0;
+    for (int r = a.y0; r <= a.y1; r++) {
+      if (a.rowR[r] < 0) continue;
+      pts[np++] = { (int16_t)a.rowL[r], (int16_t)r };
+      pts[np++] = { (int16_t)a.rowL[r], (int16_t)(r + 1) };
+      pts[np++] = { (int16_t)(a.rowR[r] + 1), (int16_t)r };
+      pts[np++] = { (int16_t)(a.rowR[r] + 1), (int16_t)(r + 1) };
+    }
+    int nh = hullOf(pts, np, hull);
+    if (k) j += ",";
+    j += "{\"cells\":" + String(a.cells);
+    j += ",\"box\":[" + String(a.x0 * 1000 / GW) + "," + String(a.y0 * 1000 / GH) + "," +
+         String((a.x1 + 1 - a.x0) * 1000 / GW) + "," + String((a.y1 + 1 - a.y0) * 1000 / GH) + "]";
+    j += ",\"poly\":[";
+    for (int h = 0; h < nh; h++) {
+      if (h) j += ",";
+      j += "[" + String(hull[h].x * 1000 / GW) + "," + String(hull[h].y * 1000 / GH) + "]";
+    }
+    j += "]}";
+  }
+  j += "]";
+  detJson = j;
+  detCount = nAreas;
+  // Learn the background: fast where still, slow where moving, so parked things fade in
+  for (int i = 0; i < GN; i++) bgGrid[i] += (curGrid[i] - bgGrid[i]) * (maskGrid[i] ? 0.02f : 0.15f);
+  detCost = millis() - t0;
+}
+
+void saveSnapshot(const String &why);
+
+void watchLoop() {
+  if (!watchOn || !cameraOk) return;
+  if (millis() - lastLoopDetect < 500 || millis() - lastSnapAt < 1500) return;
+  lastLoopDetect = millis();
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) return;
+  detectFrame(fb);
+  esp_camera_fb_return(fb);
+  if (detCount > 0 && lastDetCount == 0 && millis() - lastMotionEvent > 60000) {
+    lastMotionEvent = millis();
+    logEvent("Motion seen in " + String(detCount) + (detCount == 1 ? " area" : " areas"));
+    saveSnapshot("motion");
+  }
+  lastDetCount = detCount;
+}
+
+String detectReply() {
+  String j = "{\"watch\":" + String(watchOn ? "true" : "false");
+  j += ",\"frame\":" + String(detFrame);
+  j += ",\"age\":" + String(detAt ? millis() - detAt : 0);
+  j += ",\"cost\":" + String(detCost);
+  j += ",\"jump\":" + String(sceneJump ? "true" : "false");
+  j += ",\"areas\":" + (watchOn ? detJson : String("[]")) + "}";
+  return j;
+}
+
+// ---------- firmware from GitHub ----------
+bool ghPending = false;
+void pullGithubUpdate() {
+  if (!ghPending) return;
+  ghPending = false;
+  logEvent("Pulling firmware from GitHub");
+  NetworkClientSecure cl;
+  cl.setInsecure();
+  httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(false);
+  t_httpUpdate_return r = httpUpdate.update(cl, GH_UPDATE_URL);
+  if (r == HTTP_UPDATE_OK) {
+    logEvent("Firmware updated from GitHub, restarting");
+    delay(1000);
+    ESP.restart();
+  } else {
+    logEvent("GitHub update failed: " + httpUpdate.getLastErrorString());
+  }
+}
+
 // ---------- SD card ----------
 uint64_t sdFreeBytes() {
   if (!sdOk) return 0;
@@ -450,6 +701,13 @@ td,th{border-bottom:1px solid #eef0f4;padding:6px;text-align:left}
 .ok{color:#1e8e3e;font-weight:bold}.bad{color:#b52b27;font-weight:bold}
 .muted{color:#6b7380;font-size:13px}
 .sec{display:none}.sec.show{display:block}
+.cam{position:relative;width:100%;aspect-ratio:4/3;border-radius:6px;overflow:hidden;background:#e9ecf1}
+.cam img{position:absolute;inset:0;width:100%;height:100%;min-height:0;object-fit:fill;border-radius:0}
+.cam canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.tag{display:inline-block;padding:2px 8px;border-radius:10px;color:#fff;font-size:13px;margin:2px 4px 2px 0}
+label.chk{display:inline-block;margin:6px 10px 6px 0;font-size:15px}
+label.chk input{width:auto;margin:0 4px 0 0}
+.blue{color:#1e6fd9}
 )CSS";
 
 const char LOGIN_PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset="utf-8">
@@ -511,10 +769,16 @@ const char APP_PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=
 </div></section>
 
 <section id="con" class="sec">
-<div class="card"><img id="shot" alt="snapshot">
+<div class="card"><div class="cam"><img id="shot" alt="snapshot"><canvas id="ov"></canvas></div>
 <button onclick="snap()">Snapshot</button>
-<label><input type="checkbox" id="auto" style="width:auto" onchange="autoSnap()"> every 3 seconds</label>
-<button onclick="act('save')">Save to SD card</button></div>
+<button onclick="act('save')">Save to SD card</button>
+<button onclick="askAi()" style="border-color:#1e6fd9;color:#1e6fd9">Ask AI</button><br>
+<label class="chk"><input type="checkbox" id="auto" onchange="autoSnap()">Live</label>
+<label class="chk"><input type="checkbox" id="watch" onchange="setWatch()"><span class="blue">Local watch</span></label>
+<label class="chk"><input type="checkbox" id="autoai" onchange="saveOpts()">Send motion to AI</label>
+<p class="muted" id="vmsg">Local watch runs on the board and outlines anything that moves in blue. Ask AI sends the frame to the shared server and outlines what it sees with labels.</p></div>
+<div class="card"><b>AI view</b><div class="cam" style="margin-top:8px"><img id="aishot" alt="frame sent to AI"><canvas id="aiov"></canvas></div>
+<p id="aisum" class="muted">No AI answer yet.</p><div id="ailist"></div></div>
 </section>
 
 <section id="hlt" class="sec">
@@ -554,7 +818,10 @@ const char APP_PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=
 <input id="newp" type="password" placeholder="New password, 8 or more characters">
 <button onclick="chpw()">Change password</button><p class="muted" id="pwmsg"></p></div>
 <div class="card"><b>Firmware update</b>
-<input type="file" id="fw" accept=".bin"><button onclick="upfw()">Upload</button><p class="muted" id="fwmsg"></p></div>
+<div class="row"><span>Running</span><span id="n_fw">-</span></div>
+<button onclick="if(confirm('Pull the newest build from GitHub and restart?'))ghup()" style="border-color:#1e6fd9;color:#1e6fd9">Update from GitHub</button>
+<p class="muted" id="ghmsg">Pulls the newest build straight from the GitHub repo, no file needed.</p>
+<input type="file" id="fw" accept=".bin"><button onclick="upfw()">Upload file</button><p class="muted" id="fwmsg"></p></div>
 <div class="card"><b>Network</b><div class="row"><span>Address</span><span id="n_ip">-</span></div>
 <p class="muted">To change Wi-Fi, hold BOOT for 5 seconds while powering spILO on. That erases settings and opens the setup network.</p></div>
 </section>
@@ -567,9 +834,44 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  if(b.dataset.s=='evt')events(); if(b.dataset.s=='con')snap();});
 function api(p,o){return fetch(p,o).then(r=>{if(r.status==401){location.href='/login';throw 0}return r})}
 function act(a){api('/api/action?a='+a,{method:'POST',headers:{'X-Spilo':'1'}}).then(r=>r.text()).then(t=>{$('p_msg').textContent=t;setTimeout(status,800)})}
-let timer=null;
-function snap(){$('shot').src='/snap?t='+Date.now()}
-function autoSnap(){clearInterval(timer);if($('auto').checked)timer=setInterval(snap,3000)}
+let timer=null,lastBlob=null,localAreas=[],prevLocal=0,lastAi=0,aiBusy=false,aiData=null,snapBusy=false;
+const AI_URL='https://shared-server-azure.vercel.app/api/shared-server-v1-claude';
+const AI_COLORS=['#e8590c','#2b8a3e','#ae3ec9','#c92a2a','#f08c00','#0c8599','#5f3dc4','#d6336c'];
+function fitCanvas(cv){const r=cv.getBoundingClientRect(),d=window.devicePixelRatio||1;cv.width=Math.max(1,Math.round(r.width*d));cv.height=Math.max(1,Math.round(r.height*d));const c=cv.getContext('2d');c.setTransform(d,0,0,d,0,0);return[c,r.width,r.height]}
+function poly(c,pts,w,h){c.beginPath();pts.forEach((p,i)=>{const x=p[0]/1000*w,y=p[1]/1000*h;i?c.lineTo(x,y):c.moveTo(x,y)});c.closePath()}
+function drawLocal(){const[c,w,h]=fitCanvas($('ov'));c.clearRect(0,0,w,h);
+ localAreas.forEach(a=>{if(!a.poly||a.poly.length<3)return;poly(c,a.poly,w,h);c.fillStyle='rgba(30,111,217,.18)';c.fill();c.lineWidth=2.5;c.strokeStyle='#1e6fd9';c.stroke()})}
+function drawAi(){const[c,w,h]=fitCanvas($('aiov'));c.clearRect(0,0,w,h);if(!aiData)return;
+ (aiData.objects||[]).forEach((o,i)=>{const col=AI_COLORS[i%AI_COLORS.length];if(o.poly&&o.poly.length>=3){poly(c,o.poly,w,h);c.globalAlpha=.16;c.fillStyle=col;c.fill();c.globalAlpha=1;c.lineWidth=2.5;c.strokeStyle=col;c.stroke();
+  const x=Math.min(...o.poly.map(p=>p[0]))/1000*w,y=Math.min(...o.poly.map(p=>p[1]))/1000*h;c.font='bold 13px sans-serif';const tw=c.measureText(o.label).width+8;const ty=Math.max(0,y-18);
+  c.fillStyle=col;c.fillRect(x,ty,tw,18);c.fillStyle='#fff';c.fillText(o.label,x+4,ty+13)}})}
+function snap(){if(snapBusy)return Promise.resolve();snapBusy=true;
+ return api('/snap?t='+Date.now()).then(r=>{if(!r.ok)throw new Error('no frame');return r.blob()}).then(b=>{
+  const old=$('shot').src;lastBlob=b;$('shot').src=URL.createObjectURL(b);if(old.startsWith('blob:')&&old!==$('aishot').src)URL.revokeObjectURL(old);
+  if($('watch').checked)return api('/api/detect').then(r=>r.json()).then(j=>{localAreas=j.areas||[];drawLocal();
+   if(j.jump)$('vmsg').textContent='Scene changed all at once, relearning the background.';
+   else $('vmsg').textContent=localAreas.length?(localAreas.length+(localAreas.length==1?' moving area':' moving areas')+', board took '+j.cost+' ms'):'Nothing moving.';
+   if($('autoai').checked&&localAreas.length&&!prevLocal&&Date.now()-lastAi>20000)askAi();prevLocal=localAreas.length});
+  localAreas=[];drawLocal()}).catch(e=>{if(e)$('vmsg').textContent='Snapshot failed.'}).finally(()=>{snapBusy=false})}
+function autoSnap(){clearInterval(timer);if($('auto').checked||$('watch').checked)timer=setInterval(()=>{if($('con').classList.contains('show'))snap()},$('watch').checked?1500:3000);saveOpts()}
+function setWatch(){const on=$('watch').checked;
+ api('/api/action?a='+(on?'watchon':'watchoff'),{method:'POST',headers:{'X-Spilo':'1'}}).then(r=>r.text()).then(t=>{$('vmsg').textContent=t;if(on)$('auto').checked=true;autoSnap();snap()})}
+function saveOpts(){try{localStorage.setItem('spilo_opts',JSON.stringify({auto:$('auto').checked,autoai:$('autoai').checked}))}catch(e){}}
+function loadOpts(){try{const o=JSON.parse(localStorage.getItem('spilo_opts')||'{}');$('auto').checked=!!o.auto;$('autoai').checked=!!o.autoai}catch(e){}}
+function b64(blob){return new Promise((ok,no)=>{const f=new FileReader();f.onload=()=>ok(String(f.result).split(',')[1]);f.onerror=no;f.readAsDataURL(blob)})}
+async function askAi(){if(aiBusy)return;aiBusy=true;lastAi=Date.now();
+ try{if(!lastBlob)await snap();if(!lastBlob)throw new Error('no frame');const blob=lastBlob,areas=localAreas.slice(0,8);
+  $('aisum').textContent='Asking AI...';
+  const r=await fetch(AI_URL,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({app:'spilo-vision',text:'look',image:await b64(blob),areas:areas})});
+  const j=await r.json().catch(()=>({}));if(!r.ok||j.error)throw new Error(j.msg||j.error||('status '+r.status));
+  aiData=j;$('aishot').src=URL.createObjectURL(blob);
+  $('aisum').textContent=j.summary||'No summary.';
+  $('ailist').innerHTML=(j.objects||[]).map((o,i)=>'<div class="row"><span><span class="tag" style="background:'+AI_COLORS[i%AI_COLORS.length]+'">'+o.label.replace(/</g,'&lt;')+'</span>'+(o.moving?' moving':'')+'</span><span class="muted">'+(o.detail||'').replace(/</g,'&lt;')+'</span></div>').join('');
+  requestAnimationFrame(drawAi)}
+ catch(e){$('aisum').textContent='AI call failed: '+(e&&e.message?e.message:'no answer')}
+ finally{aiBusy=false}}
+function ghup(){api('/api/action?a=ghupdate',{method:'POST',headers:{'X-Spilo':'1'}}).then(r=>r.text()).then(t=>$('ghmsg').textContent=t)}
+window.addEventListener('resize',()=>{drawLocal();drawAi()});
 function dur(s){let d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+h+'h '+m+'m'}
 function status(){api('/api/status').then(r=>r.json()).then(j=>{
  const on=j.on?'<span class="ok">ON</span>':'<span class="bad">OFF</span>';
@@ -588,13 +890,14 @@ function status(){api('/api/status').then(r=>r.json()).then(j=>{
  $('h_mem').textContent=Math.round(j.heap/1024)+' KB + '+Math.round(j.psram/1024)+' KB';
  $('h_cam').innerHTML=j.cam?'<span class="ok">working</span>':'<span class="bad">not started</span>';
  $('h_clock').textContent=j.time;
- $('n_ip').textContent=j.ip;})}
+ $('n_ip').textContent=j.ip;$('n_fw').textContent=j.fw||'-';
+ if(j.watch!==$('watch').checked){$('watch').checked=j.watch;autoSnap()}})}
 function events(){api('/api/events').then(r=>r.json()).then(a=>{$('evbody').innerHTML=a.map(e=>'<tr><td>'+e.t+'</td><td>'+e.m.replace(/</g,'&lt;')+'</td></tr>').join('')})}
 function chpw(){const b=new URLSearchParams({old:$('oldp').value,neu:$('newp').value});
  api('/api/password',{method:'POST',headers:{'X-Spilo':'1'},body:b}).then(r=>r.text()).then(t=>{$('pwmsg').textContent=t;$('oldp').value='';$('newp').value=''})}
 function upfw(){const f=$('fw').files[0];if(!f)return;const d=new FormData();d.append('fw',f);$('fwmsg').textContent='Uploading...';
  api('/update',{method:'POST',headers:{'X-Spilo':'1'},body:d}).then(r=>r.text()).then(t=>$('fwmsg').textContent=t)}
-$('sumshot').src='/snap?t='+Date.now();status();setInterval(status,4000);
+loadOpts();autoSnap();$('sumshot').src='/snap?t='+Date.now();status();setInterval(status,4000);
 </script></body></html>)HTML";
 
 // ---------- setup mode ----------
@@ -704,11 +1007,19 @@ void beginNormalMode() {
     if (!cameraOk) { server.send(503, "text/plain", "camera not started"); return; }
     camera_fb_t *fb = freshFrame();
     if (!fb) { server.send(503, "text/plain", "no frame"); return; }
+    lastSnapAt = millis();
+    if (watchOn) detectFrame(fb);
     server.sendHeader("Cache-Control", "no-store");
     server.setContentLength(fb->len);
     server.send(200, "image/jpeg", "");
     server.sendContent((const char *)fb->buf, fb->len);
     esp_camera_fb_return(fb);
+  });
+
+  server.on("/api/detect", HTTP_GET, []() {
+    if (!requireApi()) return;
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "application/json", detectReply());
   });
 
   server.on("/api/action", HTTP_POST, []() {
@@ -731,6 +1042,17 @@ void beginNormalMode() {
     } else if (a == "save") {
       saveSnapshot("by hand");
       msg = sdOk ? "Saved to SD card." : "No SD card.";
+    } else if (a == "watchon" || a == "watchoff") {
+      watchOn = a == "watchon";
+      prefs.putBool("watch", watchOn);
+      bgReady = false; detCount = 0; lastDetCount = 0; detJson = "[]";
+      logEvent(watchOn ? "Local motion watch turned on" : "Local motion watch turned off");
+      server.send(200, "text/plain", watchOn ? "Local watch on." : "Local watch off.");
+      return;
+    } else if (a == "ghupdate") {
+      ghPending = true;
+      server.send(200, "text/plain", "Pulling the newest build from GitHub. spILO restarts by itself when it lands, about a minute.");
+      return;
     } else {
       server.send(400, "text/plain", "unknown action"); return;
     }
@@ -757,6 +1079,8 @@ void beginNormalMode() {
     j += ",\"psram\":" + String(ESP.getFreePsram());
     j += ",\"cam\":" + String(cameraOk ? "true" : "false");
     j += ",\"ip\":\"" + WiFi.localIP().toString() + "\"";
+    j += ",\"fw\":\"" + String(FW_VERSION) + "\"";
+    j += ",\"watch\":" + String(watchOn ? "true" : "false");
     j += "}";
     server.send(200, "application/json", j);
   });
@@ -897,6 +1221,7 @@ void setup() {
   passSalt = prefs.getString("salt", "");
   passHash = prefs.getString("phash", "");
 
+  watchOn = prefs.getBool("watch", false);
   cameraOk = startCamera();
   startSd();
   sensorOk = startSensor();
@@ -932,6 +1257,8 @@ void loop() {
   runSequence();
   if (setupMode) return;
   readSensor();
+  watchLoop();
+  pullGithubUpdate();
   watchPower();
   checkClock();
   writeCsv();
