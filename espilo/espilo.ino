@@ -13,6 +13,11 @@
 #include <time.h>
 #include "esp_camera.h"
 
+// Declared up front so the Arduino builder sees them before use
+struct Step { int pin; uint32_t ms; };
+String dur(uint32_t ms);
+bool startSequence(const Step *s, int n);
+
 // ---------- camera pins (GOOUUU ESP32-S3-CAM) ----------
 #define PWDN_GPIO_NUM  -1
 #define RESET_GPIO_NUM -1
@@ -242,7 +247,6 @@ bool requireAction() {
 }
 
 // ---------- power sequences ----------
-struct Step { int pin; uint32_t ms; };
 Step seq[4];
 int seqLen = 0, seqIdx = 0;
 uint32_t stepEnd = 0;
