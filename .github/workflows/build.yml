@@ -2,7 +2,7 @@ name: build firmware
 
 on:
   push:
-    branches: [main]
+    branches: [main, compile-check-v4]
   workflow_dispatch:
 
 permissions: {}
@@ -37,6 +37,7 @@ jobs:
           cp out/espilo.ino.bin espilo-wifi-update.bin
 
       - name: Publish release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: build-${{ github.run_number }}

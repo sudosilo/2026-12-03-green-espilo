@@ -6,6 +6,7 @@
 // Version 3: local motion watch on the board that outlines moving things
 // with polygons, an Ask AI button that sends the frame to the shared server
 // for labeled outlines, and firmware updates pulled straight from GitHub.
+// Version 4: phone notifications passed along through an ntfy relay server.
 
 #include <WiFi.h>
 #include <WebServer.h>
@@ -18,8 +19,10 @@
 #include "jpeg_decoder.h"
 #include <HTTPUpdate.h>
 #include <NetworkClientSecure.h>
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 
-const char *FW_VERSION = "v3";
+const char *FW_VERSION = "v4";
 const char *GH_UPDATE_URL = "https://github.com/sudosilo/2026-12-03-green-espilo/releases/latest/download/espilo-wifi-update.bin";
 
 // Declared up front so the Arduino builder sees them before use
@@ -103,6 +106,149 @@ void logEvent(const String &msg) {
     File f = SD_MMC.open("/spilo/events.log", FILE_APPEND);
     if (f) { f.println(timeText(now) + " | " + msg); f.close(); }
   }
+}
+
+// ---------- notifications through an ntfy relay ---------- GREEN PHONE EDIT
+// Sending happens in its own task, because a slow relay in the main loop
+// would stretch a half second power press into a forced shutdown.
+//NOTIFY-BEGIN
+enum { N_POWER = 1, N_MOTION = 2, N_BUMP = 4, N_LOGIN = 8, N_SYSTEM = 16, N_TEST = 128 };
+const uint32_t POWER_SETTLE_MS = 5000;
+
+String nServer, nTopic, nToken;
+bool nOn = false;
+uint8_t nMask = 31;
+
+struct NotifyJob { char url[104]; char auth[144]; char body[640]; };
+QueueHandle_t nQueue = nullptr;
+volatile int nLast = 0;           // 0 nothing yet, -1 no answer, otherwise the HTTP status
+volatile uint32_t nLastAt = 0;
+volatile uint32_t nDone = 0;      // counts finished sends, good or bad
+uint32_t nDoneSeen = 0;
+
+bool topicOk(const String &t) {
+  if (t.length() < 1 || t.length() > 64) return false;
+  for (unsigned int i = 0; i < t.length(); i++) {
+    char c = t[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+  }
+  return true;
+}
+
+bool relayOk(const String &u) {
+  if (!u.startsWith("https://") && !u.startsWith("http://")) return false;
+  if (u.length() < 10 || u.length() > 100) return false;
+  for (unsigned int i = 0; i < u.length(); i++) {
+    char c = u[i];
+    if (c <= ' ' || c > '~' || c == '"' || c == '\\' || c == '<' || c == '>') return false;
+  }
+  return true;
+}
+
+bool tokenOk(const String &t) {
+  if (t.length() > 128) return false;
+  for (unsigned int i = 0; i < t.length(); i++) {
+    char c = t[i];
+    if (c <= ' ' || c > '~' || c == '"' || c == '\\') return false;
+  }
+  return true;
+}
+
+String jsonText(const String &in) {
+  String out;
+  for (unsigned int i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if ((uint8_t)c < 32) out += ' ';
+    else out += c;
+  }
+  return out;
+}
+
+String notifyBody(const String &title, const String &msg, int priority, const char *tag, const String &ip) {
+  String j = "{\"topic\":\"" + nTopic + "\",\"title\":\"" + jsonText(title) + "\"";
+  j += ",\"message\":\"" + jsonText(msg) + "\",\"priority\":" + String(priority);
+  j += ",\"tags\":[\"" + String(tag) + "\"],\"click\":\"http://" + ip + "/\"}";
+  return j;
+}
+
+// Copies everything into the job, so the sending task never touches shared Strings
+bool notify(uint8_t kind, const String &title, const String &msg, int priority, const char *tag) {
+  if (!nQueue || setupMode || !topicOk(nTopic)) return false;
+  if (kind != N_TEST && (!nOn || !(nMask & kind))) return false;
+  static NotifyJob job;
+  String body = notifyBody(title, msg, priority, tag, WiFi.localIP().toString());
+  if (body.length() >= sizeof(job.body)) return false;
+  strlcpy(job.url, nServer.c_str(), sizeof(job.url));
+  strlcpy(job.auth, nToken.length() ? ("Bearer " + nToken).c_str() : "", sizeof(job.auth));
+  strlcpy(job.body, body.c_str(), sizeof(job.body));
+  return xQueueSend(nQueue, &job, 0) == pdTRUE;
+}
+
+// Waits for the power light to hold still, so a blinking sleep light stays quiet
+bool npKnown = false, npSent = false, npSeen = false;
+uint32_t npAt = 0;
+int powerNews(bool on, uint32_t now) {   // 1 came on, 0 went off, -1 nothing to say
+  if (!npKnown) { npKnown = true; npSent = npSeen = on; npAt = now; return -1; }
+  if (on != npSeen) { npSeen = on; npAt = now; return -1; }
+  if (npSeen != npSent && now - npAt >= POWER_SETTLE_MS) { npSent = npSeen; return npSent ? 1 : 0; }
+  return -1;
+}
+//NOTIFY-END
+
+int sendJob(const NotifyJob &job) {
+  esp_http_client_config_t cfg = {};
+  cfg.url = job.url;
+  cfg.method = HTTP_METHOD_POST;
+  cfg.timeout_ms = 10000;
+  cfg.crt_bundle_attach = esp_crt_bundle_attach;  // checks the relay's certificate
+  cfg.disable_auto_redirect = true;               // never hand the token to another host
+  esp_http_client_handle_t c = esp_http_client_init(&cfg);
+  if (!c) return -1;
+  esp_http_client_set_header(c, "Content-Type", "application/json");
+  if (job.auth[0]) esp_http_client_set_header(c, "Authorization", job.auth);
+  esp_http_client_set_post_field(c, job.body, strlen(job.body));
+  int code = esp_http_client_perform(c) == ESP_OK ? esp_http_client_get_status_code(c) : -1;
+  esp_http_client_cleanup(c);
+  return code;
+}
+
+void notifyTask(void *) {
+  static NotifyJob job;
+  for (;;) {
+    if (xQueueReceive(nQueue, &job, portMAX_DELAY) != pdTRUE) continue;
+    int code = -1;
+    for (int t = 0; t < 4; t++) {
+      if (t) vTaskDelay(pdMS_TO_TICKS(5000 * t));
+      for (int w = 0; w < 120 && WiFi.status() != WL_CONNECTED; w++) vTaskDelay(pdMS_TO_TICKS(1000));
+      code = sendJob(job);
+      if (code > 0 && code < 500) break;  // a clear yes or no, trying again changes nothing
+    }
+    nLast = code; nLastAt = millis(); nDone = nDone + 1;
+  }
+}
+
+void startNotify() {
+  nServer = prefs.getString("nserver", "https://ntfy.sh");
+  nTopic = prefs.getString("ntopic", "");
+  nToken = prefs.getString("ntoken", "");
+  nOn = prefs.getBool("non", false);
+  nMask = prefs.getUChar("nmask", 31);
+  if (!topicOk(nTopic)) {
+    // The topic name is the only lock on a public relay, so make it unguessable
+    nTopic = "spilo-";
+    for (int i = 0; i < 4; i++) { char h[9]; snprintf(h, sizeof(h), "%08lx", (unsigned long)esp_random()); nTopic += h; }
+    prefs.putString("ntopic", nTopic);
+  }
+  nQueue = xQueueCreate(8, sizeof(NotifyJob));
+  if (nQueue) xTaskCreatePinnedToCore(notifyTask, "notify", 10240, nullptr, 1, nullptr, 0);
+}
+
+void watchNotify() {
+  if (nDone == nDoneSeen) return;
+  nDoneSeen = nDone;
+  int c = nLast;
+  if (c < 200 || c > 299) logEvent(c < 0 ? String("Notification failed, relay did not answer") : "Notification refused by relay, status " + String(c));
 }
 
 // ---------- SHA-256 (self contained) ----------
@@ -599,6 +745,9 @@ void watchLoop() {
   if (detCount > 0 && lastDetCount == 0 && millis() - lastMotionEvent > 60000) {
     lastMotionEvent = millis();
     logEvent("Motion seen in " + String(detCount) + (detCount == 1 ? " area" : " areas"));
+    static uint32_t lastTold = 0;
+    if ((!lastTold || millis() - lastTold > 300000) &&
+        notify(N_MOTION, "Motion at the server", "The camera saw something move.", 3, "eyes")) lastTold = millis();
     saveSnapshot("motion");
   }
   lastDetCount = detCount;
@@ -817,6 +966,21 @@ const char APP_PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=
 <input id="oldp" type="password" placeholder="Current password">
 <input id="newp" type="password" placeholder="New password, 8 or more characters">
 <button onclick="chpw()">Change password</button><p class="muted" id="pwmsg"></p></div>
+<div class="card"><b>Phone notifications</b><br>
+<label class="chk"><input type="checkbox" id="nt_on"><span class="blue">Send notifications</span></label>
+<p class="muted">Relay server</p><input id="nt_server" autocapitalize="off" autocomplete="off" spellcheck="false">
+<p class="muted">Topic. Anyone who knows this name can read the messages, so keep it hard to guess.</p><input id="nt_topic" autocapitalize="off" autocomplete="off" spellcheck="false">
+<p class="muted">Access token, only for a private relay</p><input id="nt_token" type="password" autocomplete="new-password">
+<label class="chk" id="nt_clrow" style="display:none"><input type="checkbox" id="nt_clear">Forget saved token</label>
+<p class="muted">Tell me about</p>
+<label class="chk"><input type="checkbox" class="nt_k" value="1">Server on or off</label>
+<label class="chk"><input type="checkbox" class="nt_k" value="2">Motion</label>
+<label class="chk"><input type="checkbox" class="nt_k" value="4">Bumps</label>
+<label class="chk"><input type="checkbox" class="nt_k" value="8">Logins</label>
+<label class="chk"><input type="checkbox" class="nt_k" value="16">spILO restarts</label><br>
+<button onclick="ntSave()">Save</button><button onclick="ntTest()">Save and send test</button>
+<p class="muted" id="nt_msg"></p>
+<p><a id="nt_link" target="_blank" rel="noopener noreferrer" style="color:#1e6fd9">Open this topic to subscribe</a></p></div>
 <div class="card"><b>Firmware update</b>
 <div class="row"><span>Running</span><span id="n_fw">-</span></div>
 <button onclick="if(confirm('Pull the newest build from GitHub and restart?'))ghup()" style="border-color:#1e6fd9;color:#1e6fd9">Update from GitHub</button>
@@ -831,7 +995,7 @@ const $=id=>document.getElementById(id);
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
  document.querySelectorAll('.sec').forEach(s=>s.classList.remove('show'));$(b.dataset.s).classList.add('show');
- if(b.dataset.s=='evt')events(); if(b.dataset.s=='con')snap();});
+ if(b.dataset.s=='evt')events(); if(b.dataset.s=='con')snap(); if(b.dataset.s=='set')ntLoad();});
 function api(p,o){return fetch(p,o).then(r=>{if(r.status==401){location.href='/login';throw 0}return r})}
 function act(a){api('/api/action?a='+a,{method:'POST',headers:{'X-Spilo':'1'}}).then(r=>r.text()).then(t=>{$('p_msg').textContent=t;setTimeout(status,800)})}
 let timer=null,lastBlob=null,localAreas=[],prevLocal=0,lastAi=0,aiBusy=false,aiData=null,snapBusy=false;
@@ -895,6 +1059,19 @@ function status(){api('/api/status').then(r=>r.json()).then(j=>{
 function events(){api('/api/events').then(r=>r.json()).then(a=>{$('evbody').innerHTML=a.map(e=>'<tr><td>'+e.t+'</td><td>'+e.m.replace(/</g,'&lt;')+'</td></tr>').join('')})}
 function chpw(){const b=new URLSearchParams({old:$('oldp').value,neu:$('newp').value});
  api('/api/password',{method:'POST',headers:{'X-Spilo':'1'},body:b}).then(r=>r.text()).then(t=>{$('pwmsg').textContent=t;$('oldp').value='';$('newp').value=''})}
+function ntLink(){const s=$('nt_server').value.trim().replace(/\/+$/,'');if(/^https?:\/\//.test(s))$('nt_link').href=s+'/'+encodeURIComponent($('nt_topic').value.trim());else $('nt_link').removeAttribute('href')}
+$('nt_server').oninput=$('nt_topic').oninput=ntLink;
+function ntLoad(){return api('/api/notify').then(r=>r.json()).then(j=>{$('nt_on').checked=j.on;$('nt_server').value=j.server;$('nt_topic').value=j.topic;$('nt_token').value='';$('nt_clear').checked=false;
+ $('nt_token').placeholder=j.token?'A token is saved':'None';$('nt_clrow').style.display=j.token?'':'none';
+ document.querySelectorAll('.nt_k').forEach(c=>c.checked=!!(j.mask&c.value));ntLink();return j})}
+function ntSave(){let m=0;document.querySelectorAll('.nt_k').forEach(c=>{if(c.checked)m|=+c.value});
+ const b=new URLSearchParams({on:$('nt_on').checked?1:0,server:$('nt_server').value,topic:$('nt_topic').value,token:$('nt_token').value,cleartoken:$('nt_clear').checked?1:0,mask:m});
+ return api('/api/notify',{method:'POST',headers:{'X-Spilo':'1'},body:b}).then(r=>r.text().then(t=>{$('nt_msg').textContent=t;return r.ok?ntLoad():null}))}
+async function ntTest(){const a=await ntSave();if(!a)return;
+ const r=await api('/api/notifytest',{method:'POST',headers:{'X-Spilo':'1'}});$('nt_msg').textContent=await r.text();if(!r.ok)return;
+ for(let i=0;i<45;i++){await new Promise(k=>setTimeout(k,2000));const j=await api('/api/notify').then(x=>x.json());
+  if(j.done!==a.done){$('nt_msg').textContent=j.last>=200&&j.last<300?'The relay took the message.':j.last<0?'The relay did not answer.':'The relay refused it, status '+j.last+'.';return}}
+ $('nt_msg').textContent='Still trying. The Events page will show it if it fails.'}
 function upfw(){const f=$('fw').files[0];if(!f)return;const d=new FormData();d.append('fw',f);$('fwmsg').textContent='Uploading...';
  api('/update',{method:'POST',headers:{'X-Spilo':'1'},body:d}).then(r=>r.text()).then(t=>$('fwmsg').textContent=t)}
 loadOpts();autoSnap();$('sumshot').src='/snap?t='+Date.now();status();setInterval(status,4000);
@@ -975,6 +1152,7 @@ void beginNormalMode() {
       server.sendHeader("Location", "/");
       server.send(302, "text/plain", "");
       logEvent("Login from " + server.client().remoteIP().toString());
+      notify(N_LOGIN, "spILO login", "Someone logged in from " + server.client().remoteIP().toString() + ".", 2, "key");
       return;
     }
     failCount++;
@@ -983,6 +1161,7 @@ void beginNormalMode() {
       lockUntil = millis() + 5UL * 60UL * 1000UL;
       failCount = 0;
       logEvent("Login locked for 5 minutes");
+      notify(N_LOGIN, "spILO login locked", "Five wrong passwords, last one from " + server.client().remoteIP().toString() + ".", 4, "lock");
     }
     delay(800);
     sendLogin("Wrong username or password.");
@@ -1111,6 +1290,42 @@ void beginNormalMode() {
     server.send(200, "text/plain", "Password changed. Other sessions were logged out.");
   });
 
+  server.on("/api/notify", HTTP_GET, []() {
+    if (!requireApi()) return;
+    String j = "{\"on\":" + String(nOn ? "true" : "false");
+    j += ",\"server\":\"" + jsonText(nServer) + "\",\"topic\":\"" + nTopic + "\"";
+    j += ",\"token\":" + String(nToken.length() ? "true" : "false");
+    j += ",\"mask\":" + String(nMask) + ",\"last\":" + String((int)nLast);
+    j += ",\"done\":" + String((unsigned long)nDone) + "}";
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "application/json", j);
+  });
+
+  server.on("/api/notify", HTTP_POST, []() {
+    if (!requireAction()) return;
+    String u = server.arg("server"), t = server.arg("topic"), k = server.arg("token");
+    u.trim(); t.trim(); k.trim();
+    while (u.endsWith("/")) u.remove(u.length() - 1);
+    if (!relayOk(u)) { server.send(400, "text/plain", "Relay server must start with https:// or http://"); return; }
+    if (!topicOk(t)) { server.send(400, "text/plain", "Topic can use letters, numbers, dash and underscore, up to 64."); return; }
+    if (!tokenOk(k)) { server.send(400, "text/plain", "That token has characters that do not belong in a token."); return; }
+    if (k.length()) nToken = k;
+    else if (u != nServer || server.arg("cleartoken") == "1") nToken = "";  // an old token never goes to a new relay
+    nServer = u; nTopic = t;
+    nOn = server.arg("on") == "1";
+    nMask = (uint8_t)(server.arg("mask").toInt() & 31);
+    prefs.putString("nserver", nServer); prefs.putString("ntopic", nTopic);
+    prefs.putString("ntoken", nToken); prefs.putBool("non", nOn); prefs.putUChar("nmask", nMask);
+    logEvent(nOn ? "Notifications saved, on" : "Notifications saved, off");
+    server.send(200, "text/plain", nOn ? "Saved. Notifications are on." : "Saved. Notifications are off.");
+  });
+
+  server.on("/api/notifytest", HTTP_POST, []() {
+    if (!requireAction()) return;
+    bool ok = notify(N_TEST, "spILO test", "Notifications are getting through.", 3, "white_check_mark");
+    server.send(ok ? 200 : 503, "text/plain", ok ? "Sending test..." : "Could not queue the test.");
+  });
+
   server.on("/update", HTTP_POST,
     []() {
       if (!requireAction()) return;
@@ -1158,6 +1373,9 @@ void readSensor() {
   if (fabsf(dev) > 0.25f && millis() - lastBump > 20000) {
     lastBump = millis();
     logEvent("Movement or bump detected (" + String(fabsf(dev), 2) + " g)");
+    static uint32_t lastTold = 0;
+    if ((!lastTold || millis() - lastTold > 300000) &&
+        notify(N_BUMP, "Server bumped", "The sensor felt a movement of " + String(fabsf(dev), 2) + " g.", 4, "warning")) lastTold = millis();
     saveSnapshot("movement");
   }
   if (millis() - lastVibWindow >= 1000) {
@@ -1185,6 +1403,9 @@ void watchPower() {
     logEvent(on ? "Server power came ON" : "Server power went OFF");
     saveSnapshot(on ? "power on" : "power off");
   }
+  int news = powerNews(on, millis());
+  if (news == 1) notify(N_POWER, "Server is ON", "The server power light came on.", 3, "green_circle");
+  if (news == 0) notify(N_POWER, "Server is OFF", "The server power light went off.", 5, "red_circle");
 }
 
 void checkClock() {
@@ -1247,8 +1468,10 @@ void setup() {
   configTzTime(TZ_INFO, "pool.ntp.org", "time.nist.gov");
   lastOn = serverIsOn();
   onSince = time(nullptr); onSinceMs = millis();
+  startNotify();
   beginNormalMode();
   logEvent("Network up at " + WiFi.localIP().toString());
+  notify(N_SYSTEM, "spILO started", "The board is up at " + WiFi.localIP().toString() + ". Server is " + String(lastOn ? "on." : "off."), 2, "electric_plug");
 }
 
 void loop() {
@@ -1260,6 +1483,7 @@ void loop() {
   watchLoop();
   pullGithubUpdate();
   watchPower();
+  watchNotify();
   checkClock();
   writeCsv();
 }
