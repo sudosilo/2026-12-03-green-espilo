@@ -28,6 +28,7 @@ const char *GH_UPDATE_URL = "https://github.com/sudosilo/2026-12-03-green-espilo
 // Declared up front so the Arduino builder sees them before use
 struct Step { int pin; uint32_t ms; };
 struct Pt { int16_t x, y; };
+struct NotifyJob;
 String dur(uint32_t ms);
 bool startSequence(const Step *s, int n);
 
